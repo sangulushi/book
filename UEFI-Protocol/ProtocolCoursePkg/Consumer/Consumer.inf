@@ -1,0 +1,22 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Consumer
+  FILE_GUID      = F783266F-D8B0-4057-9659-2B9B412B56B4
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = UefiMain
+
+[Sources]
+  Consumer.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ProtocolCoursePkg/ProtocolCoursePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gCourseCounterProtocolGuid ## CONSUMES

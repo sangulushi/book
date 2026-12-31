@@ -1,0 +1,11 @@
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = ProtocolCoursePkg
+  PACKAGE_GUID      = 4421586B-7AA2-44E4-93DA-D47774A519AB
+  PACKAGE_VERSION   = 1.0
+
+[Includes]
+  Include
+
+[Protocols]
+  gCourseCounterProtocolGuid = { 0x58f16a92, 0x441d, 0x4a4f, { 0x95, 0x17, 0x2c, 0x38, 0x62, 0xe4, 0xfa, 0x3d } }
