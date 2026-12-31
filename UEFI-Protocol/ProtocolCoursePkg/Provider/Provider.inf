@@ -1,0 +1,23 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Provider
+  FILE_GUID      = 87904E28-54FE-4A78-B1C9-B51BE3572FB7
+  MODULE_TYPE    = UEFI_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = CourseProviderEntry
+  UNLOAD_IMAGE   = CourseProviderUnload
+
+[Sources]
+  Provider.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  ProtocolCoursePkg/ProtocolCoursePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gCourseCounterProtocolGuid ## PRODUCES
