@@ -2,10 +2,27 @@
 
 > 更新：2026-12-31  
 > 环境：两台 Windows 11 实体电脑、VMware Workstation 17.x、Win10 x64 调试虚拟机、Win7 x64 UEFI 目标虚拟机、EDK II / VS2010、新版 WinDbg。  
-> 本文为跨物理电脑调试指南，包含虚拟机配置、连接验证、PDB 与源码加载、断点及故障排查。网络地址均为演示用局域网地址，请替换为实际值。  
-> 验证状态：依据 Microsoft EXDI 文档及 VMware 社区资料整理，未在实际两台电脑上完成端到端实机验证。尤其需要验证 Workstation 版本、虚拟化后端、EXDI 连接及 EFI 符号支持。
+> 本文为跨物理电脑调试指南，包含虚拟机配置、连接验证、PDB 与源码加载、断点及故障排查。网络地址采用本次实际实验环境的私有 IPv4 地址；以后换机器或网络时再调整。  
+> 验证状态：本次用户已进入 WinDbg 的 `kd>` 命令状态，并手工登记 EFI 模块；当时符号尚未加载成功（`no symbols`）。本文记录实际配置、已观察到的现象和后续排查办法，不把源码断点命中视为已经验证。VMware 版本、虚拟化后端和 EFI 符号兼容性仍需在实际环境中确认。
 
 同一台宿主机上的调试方法参见 [VMware + WinDbg EXDI UEFI 调试配置](VMware%20WinDbg%20EXDI%20UEFI调试配置.md)。
+
+## 0. 下次调试的操作顺序（先看这里）
+
+| 步骤 | 在哪里操作 | 要做什么 |
+| --- | --- | --- |
+| 1 | 实体电脑 B（Win11） | 目标 Win7 虚拟机完全关机，确认 UEFI 固件及 .vmx 中 guest64 / guest64.remote 配置 |
+| 2 | 实体电脑 B | 启动目标 VM，进入 UEFI Shell（或让自己的 EFI 在入口打印基址后等待） |
+| 3 | 实体电脑 B | 确认 VMware 进程监听 TCP 8864；防火墙仅允许 .102 访问 |
+| 4 | 虚拟机 A（Win10） | 确认桥接地址 192.168.0.102，测试与 192.168.0.100:8864 连通 |
+| 5 | 虚拟机 A → 新版 WinDbg | File → Start debugging → Attach to kernel → EXDI，选 VMware / x64 / Windows |
+| 6 | WinDbg | GDB 服务器填写 192.168.0.100:8864，勾选 Break on connections，连接后验证寄存器及反汇编 |
+| 7 | 编译端 → Win10 调试 VM | 保存同次编译的原始 EFI、PDB 和源码；附加 .exepath+、.sympath+、.srcpath+ |
+| 8 | 目标 EFI / WinDbg | 获取当前 ImageBase / ImageSize；在 EFI 等待输入时 Break，手工 .reload /f |
+| 9 | WinDbg | lmvm、x 验证真实 PDB；设置尚未执行的函数断点，g 后回目标 VM 按键 |
+| 10 | WinDbg | 断点命中后 .open -a @$ip；逐步执行，调试结束时按第 11 节恢复 |
+
+**本次连接地址：`192.168.0.100:8864`。** 不是虚拟机 B 的 DHCP 地址 `192.168.0.150`，也不是 `127.0.0.1:8864`（除非专门使用 SSH 本地端口转发）。无需串口线，也无需专门添加 VMware Serial Port。
 
 ## 1. 调试原理
 
@@ -14,26 +31,26 @@ EXDI（Extended Debugging Interface）使 WinDbg 能够通过 GDB 远程协议�
 本指南采用两台实体电脑、各运行一台 VMware 虚拟机的场景：
 
 ```text
-实体电脑 A：Windows 11（192.168.1.101）
-  └─ 虚拟机 A：Windows 10（192.168.1.102，桥接）
+实体电脑 A：Windows 11（192.168.0.101）
+  └─ 虚拟机 A：Windows 10（192.168.0.102，桥接）
        └─ 新版 WinDbg / EXDI
                   |
-                  | TCP 192.168.1.100:8864
+                  | TCP 192.168.0.100:8864
                   | 可信测试局域网
                   v
-实体电脑 B：Windows 11（192.168.1.100）
+实体电脑 B：Windows 11（192.168.0.100）
   └─ vmware-vmx.exe / GDB Stub
        └─ 虚拟机 B：Windows 7 x64（UEFI）
-            ├─ DHCP 示例地址：192.168.1.150
-            └─ 需要调试的 MyBoot.efi
+            ├─ DHCP 当前取得地址：192.168.0.150
+            └─ 需要调试的 wyefinbp.efi
 ```
 
-| 设备 | 系统 | 示例 IP | 任务 |
+| 设备 | 系统 | 本次 IP | 任务 |
 | --- | --- | --- | --- |
-| 实体电脑 A | Windows 11 | 192.168.1.101 | 运行调试虚拟机 |
-| 虚拟机 A | Windows 10 x64 | 192.168.1.102 | 安装新版 WinDbg、保存 PDB 和源码 |
-| 实体电脑 B | Windows 11 | 192.168.1.100 | 运行 VMware GDB Stub |
-| 虚拟机 B | Windows 7 x64 | 192.168.1.150（DHCP） | 执行被调试的 EFI |
+| 实体电脑 A | Windows 11 | 192.168.0.101 | 运行调试虚拟机 |
+| 虚拟机 A | Windows 10 x64 | 192.168.0.102 | 安装新版 WinDbg、保存 PDB 和源码 |
+| 实体电脑 B | Windows 11 | 192.168.0.100 | 运行 VMware GDB Stub |
+| 虚拟机 B | Windows 7 x64 | 192.168.0.150（DHCP） | 执行被调试的 EFI |
 
 **WinDbg 连接的是实体电脑 B 的 IP 和 TCP 8864，而不是虚拟机 B 的 DHCP IP。**
 
@@ -93,7 +110,7 @@ VM → Settings → Options → Advanced → Firmware type → UEFI
 
 ### 3.2 配置虚拟机网络
 
-如果目标程序需要 PXE、DHCP、TFTP 或其他网络功能，可以保留桥接网络，使 Win7 虚拟机按实际需要从 DHCP 取得地址。
+如果目标程序需要 PXE、DHCP、TFTP 或其他网络功能，可以在 VM → Settings → Network Adapter 中选择 Bridged，勾选 Connect at power on，使 Win7 虚拟机按实际需要从 DHCP 取得地址。本次获取的地址为 `192.168.0.150`，不要求长期固定。
 
 但 EXDI 调试连接与目标虚拟机的网络地址无关，不需要为 Win7 虚拟机配置固定 IP，也不需要为了 EXDI 修改 DHCP 服务器。
 
@@ -149,7 +166,7 @@ Get-NetFirewallProfile | Select-Object Name, Enabled
 在实体电脑 B 的管理员 PowerShell 中，根据实际地址配置规则：
 
 ```powershell
-New-NetFirewallRule -DisplayName "VMware GDB Debug 8864" -Direction Inbound -Protocol TCP -LocalPort 8864 -LocalAddress 192.168.1.100 -RemoteAddress 192.168.1.102 -Profile Private -Action Allow
+New-NetFirewallRule -DisplayName "VMware GDB Debug 8864" -Direction Inbound -Protocol TCP -LocalPort 8864 -LocalAddress 192.168.0.100 -RemoteAddress 192.168.0.102 -Profile Private -Action Allow
 ```
 
 | 参数 | 含义 |
@@ -194,7 +211,7 @@ tasklist /fi "PID eq 12345"
 | 结果 | 解释 |
 | --- | --- |
 | 0.0.0.0:8864 / LISTENING | 监听所有 IPv4 接口；仍需受限防火墙 |
-| 192.168.1.100:8864 / LISTENING | 监听指定局域网地址 |
+| 192.168.0.100:8864 / LISTENING | 监听指定局域网地址 |
 | 127.0.0.1:8864 / LISTENING | 只能直接本机连接；远程配置尚未生效或受版本限制 |
 | 无输出 | GDB Stub 可能未启动、配置未生效、后端不支持或端口不同 |
 | ESTABLISHED | 已有 TCP 连接；不等于 EXDI 已完成握手 |
@@ -212,7 +229,7 @@ VM → Settings → Network Adapter
 → Bridged: Connected directly to the physical network
 ```
 
-启动 Win10 并运行 ipconfig，确认其实际 IPv4 地址。
+启动 Win10 并运行 `ipconfig`，确认本次实际地址为 `192.168.0.102`。同时检查子网掩码、网关及桥接对应的物理网卡是否正确（多网卡时可在 Virtual Network Editor 中将 VMnet0 桥接到实际使用的网卡）。
 
 实体电脑 A 本身无需设置 GDB Stub；调试虚拟机 A 不需要 Serial Port。
 
@@ -221,19 +238,19 @@ VM → Settings → Network Adapter
 在 Win10 虚拟机中执行：
 
 ```cmd
-ping 192.168.1.100
+ping 192.168.0.100
 ```
 
 Ping 只能判断 ICMP 是否可达。进一步在 PowerShell 中测试：
 
 ```powershell
-Test-NetConnection 192.168.1.100 -Port 8864
+Test-NetConnection 192.168.0.100 -Port 8864
 ```
 
 预期：
 
 ```text
-RemoteAddress    : 192.168.1.100
+RemoteAddress    : 192.168.0.100
 RemotePort       : 8864
 TcpTestSucceeded : True
 ```
@@ -242,7 +259,7 @@ True 表示 TCP 层连接成功，并不能保证 GDB-RSP 或 WinDbg EXDI 握手
 
 ## 5. WinDbg EXDI 连接
 
-在 Win10 调试虚拟机打开新版 WinDbg，依次选择：
+在 Win10 调试虚拟机打开新版 WinDbg（不要误打开 WinDbg Classic 或 Intel UDK 启动器），依次选择：
 
 ```text
 File → Start debugging → Attach to kernel → EXDI
@@ -254,7 +271,7 @@ File → Start debugging → Attach to kernel → EXDI
 | Target architecture | x64 |
 | Target OS | Windows |
 | Image scanning heuristic size | 先保留默认值；必要时尝试 0xFE - PreNT |
-| Gdb server and port | 192.168.1.100:8864（实体电脑 B 的实际 IP） |
+| Gdb server and port | 192.168.0.100:8864（实体电脑 B 的实际 IP） |
 | Break on connections | 勾选 |
 | Show communication packet log | 初次可不勾选，连接异常时启用 |
 
@@ -262,7 +279,7 @@ Target type 选择 VMware，是因为实际 GDB 服务端由 VMware 提供。Win
 
 Image scanning 的 None 不等同于完全关闭所有扫描；Microsoft 文档说明它可能回退到传统映像扫描方式。
 
-点击 OK。出现可输入命令的中断状态后，验证：
+点击 OK。出现可输入命令的中断状态（例如 `kd>`）后，验证：
 
 ```text
 r
@@ -349,6 +366,54 @@ D:\UefiDebug\
 ```
 
 被调试端只需运行对应版本的 EFI。调试端应保留同次构建的 PDB、原始 EFI、中间文件和源码快照。不能仅凭文件名相同使用另一次编译的 PDB。
+
+### 6.4 本次实际 VS2010 / EDK II 编译脚本与改名流程
+
+当前项目由 `C:\WFBS\Src` 下的旧版 EDK II 构建。用户本次使用的脚本如下（按实际提供的脚本记录）：
+
+```bat
+set wfbspath=c:\wfbs
+c:
+cd   %wfbspath%\src
+call %wfbspath%\src\EdkSetup.bat
+copy  uefi\book\AppPkg\AppPkgEfiNbp2.dsc  uefi\book\AppPkg\AppPkg.dsc
+build -a X64 -p uefi\book\AppPkg\AppPkg.dsc
+rem build -a X64 -p uefi\book\Nt32Pkg\Nt32Pkg.dsc
+rem build -a X64 -p StdLib\StdLib.dsc
+
+copy  %wfbspath%\Src\Build\AppPkg\DEBUG_VS2010x86\X64\wyefinbp2.efi  %wfbspath%\src\wyefi2\wyefinbp.efi
+pause
+```
+
+其中最后一条 copy 将原始 EFI 复制并改名；不会重新链接，也不会因为文件名改变而自动生成新 PDB。
+
+| 文件 / 目录 | 本次实际位置 |
+| --- | --- |
+| EDK II 根目录 | `C:\WFBS\Src` |
+| 原始 EFI | `C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\wyefinbp2.efi` |
+| 复制后 EFI | `C:\WFBS\Src\wyefi2\wyefinbp.efi` |
+| PDB 目录（本次 WinDbg 已配置） | `C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\WYEfi2\wyefinbp2\DEBUG` |
+| 源码目录（本次 WinDbg 已配置） | `C:\WFBS\Src\WYEfi2` |
+
+注意：上表 PDB 目录已在用户的 WinDbg 中通过路径检查，但仍需实际核对文件名和文件存在性；不能仅凭目录名断言 PDB 已生成或匹配。若在另一台机器编译，需要把同次编译产物复制到调试 VM 的对应目录，或者改用调试 VM 上真实存在的路径。这里的路径不是 Win7 目标 VM 内的路径。
+
+编译命令未显式指定 `-b DEBUG -t VS2010x86`，实际默认值来自当前 EDK II 配置和环境变量；本次输出目录显示 DEBUG_VS2010x86。建议检查 `Conf\target.txt` 与 build 输出，不要误以为所有环境的默认值相同。批处理原版未检查 build 是否成功，实际部署前应确认编译完成，避免复制上一次遗留的旧文件；可在 call、copy、build 各步骤后检查 ERRORLEVEL。
+
+在 **Win10 调试虚拟机** 的 PowerShell 中查找相应文件：
+
+```powershell
+Get-ChildItem 'C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64' -Recurse -File |
+    Where-Object { $_.Name -like 'wyefinbp*' } |
+    Select-Object FullName, Length
+```
+
+如果只需要比较两个 EFI 是否一致，使用 CMD（或在 PowerShell 中明确调用 fc.exe）：
+
+```cmd
+fc.exe /b C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\wyefinbp2.efi C:\WFBS\Src\wyefi2\wyefinbp.efi
+```
+
+也可用 PowerShell 的 Get-FileHash 计算 SHA256。此比较只验证这两份本地文件，不证明目标 VM 中实际启动的 EFI 一定也是该版本；部署时也应核实实际运行的文件。
 
 ## 7. 在 WinDbg 调试过程中添加源码与 PDB
 
@@ -495,7 +560,9 @@ UefiMain (
 
 以上是独立测试应用入口示例；要确保 INF 包含所需 UefiApplicationEntryPoint、UefiLib、UefiBootServicesTableLib 和 gEfiLoadedImageProtocolGuid，DSC 已映射这些库。更完整的示例请参见同一宿主机调试文档。
 
-在 UEFI Shell 中手动运行自己的测试 EFI，记录实际打印地址，并保留等待输入的时间，让 WinDbg 中断和设置断点。此时 UefiMain 已开始执行，因此不要期待在已经执行过去的入口处重新中断，应选择等待之后尚未执行的函数或指令。
+在 UEFI Shell 中手动运行自己的测试 EFI，记录实际打印地址，并保留等待输入的时间，让 WinDbg 中断和设置断点。若已通过 EXDI 暂停 CPU，先在 WinDbg 执行 `g` 才能操作 Shell。
+
+例如使用 UEFI Shell 的 `map -r` 刷新映射，再用 `fs0:`、`ls` 查找实际存放 EFI 的卷和目录，进入正确目录后执行 `wyefinbp.efi`。实际卷也可能是 `fs1:`、`fs2:` 等，应以文件列表为准。不要把 Windows 内的 C: 路径当作 UEFI Shell 的路径。无需为了首次调试而替换系统的 bootmgfw.efi。此时 UefiMain 已开始执行，因此不要期待在已经执行过去的入口处重新中断，应选择等待之后尚未执行的函数或指令。
 
 ### 7.6 验证符号
 
@@ -570,6 +637,154 @@ lmvm MyBoot
 !sym quiet
 ```
 
+### 7.9 本次实际操作：wyefinbp2.efi 改名后的符号加载
+
+#### 7.9.1 在 EFI 中打印当前加载基址、大小，并等待
+
+第 7.5 节已经给出完整入口示例。若现有 EFI 入口已经获得 ImageHandle，只需在合适位置（ExitBootServices 之前）查询协议并打印：
+
+```c
+EFI_STATUS Status;
+EFI_LOADED_IMAGE_PROTOCOL *LoadedImage;
+
+Status = gBS->HandleProtocol(
+    ImageHandle,
+    &gEfiLoadedImageProtocolGuid,
+    (VOID **)&LoadedImage
+);
+
+if (!EFI_ERROR(Status)) {
+    Print(L"ImageBase = %p\n", LoadedImage->ImageBase);
+    Print(L"ImageSize = 0x%Lx\n", (UINT64)LoadedImage->ImageSize);
+
+    Print(L".reload /f wyefinbp2.efi=0x%Lx,0x%Lx\n",
+          (UINT64)(UINTN)LoadedImage->ImageBase,
+          (UINT64)LoadedImage->ImageSize);
+}
+```
+
+需要 include `<Protocol/LoadedImage.h>`、`<Library/UefiLib.h>`、`<Library/UefiBootServicesTableLib.h>`，并确保相应 INF / DSC 配置存在。若在已有程序中修改，用程序本身的错误处理方式替代此示例的控制流。用户已有等待按键的实现时，可在打印后调用自己的等待函数；否则参考第 7.5 节。
+
+本次实际尝试使用的数值是：
+
+| 字段 | 本次值 |
+| --- | --- |
+| ImageBase | `0xDF01000` |
+| ImageSize | `0x6D2C0` |
+| 映像范围末端（不含） | `0xDF6E2C0` |
+
+每次重新启动或重新加载 EFI 都可能改变 ImageBase，必须重新记录真实值。不能把 EFI 的磁盘文件大小当作 ImageSize。
+
+想在入口第一行执行前就下断点时，需要选择不同的时机：例如自有测试加载器调用 LoadImage 后、StartImage 前，使用返回的子 ImageHandle 查询 Loaded Image Protocol，再暂停并设置目标入口/函数断点。仅在入口内部打印地址的办法不能追溯已经执行过的代码。
+
+#### 7.9.2 本次推荐使用原始构建名加载
+
+在 WinDbg 中如果当前目标正在运行，先使用 Break（Ctrl+Break 或图形界面中的中断操作）。EFI 处于等待键盘输入的状态时执行以下命令。
+
+若前一次已经以 wyefinbp 注册了失败的模块，先移除旧登记（这只是 WinDbg 的模块/符号记录，不会卸载 EFI）：
+
+```text
+.reload /u wyefinbp.efi
+```
+
+如果此前没有这个模块，可以跳过。接着添加真实的映像、符号、源码路径：
+
+```text
+.exepath+ C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64
+.sympath+ C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\WYEfi2\wyefinbp2\DEBUG
+.srcpath+ C:\WFBS\Src\WYEfi2
+.exepath
+.sympath
+.srcpath
+!sym noisy
+.reload /f wyefinbp2.efi=0xDF01000,0x6D2C0
+lm
+lmvm wyefinbp2
+x wyefinbp2!*
+```
+
+最后的地址和大小必须替换为每次实际加载值。建议使用原始文件名 wyefinbp2.efi，因为它与原始 EDK II 构建名称一致，且本地映像目录内有这个名字；实际启动的改名文件只要与它字节一致，就可尝试用原始映像关联符号。能否加载仍取决于 EFI 内有效的 PE/COFF 调试信息、PDB 签名/age 匹配及 EXDI 支持情况。
+
+如果想保留实际部署名，另一种可尝试的办法是：
+
+```text
+.reload /u wyefinbp2.efi
+.exepath+ C:\WFBS\Src\wyefi2
+.reload /f wyefinbp.efi=0xDF01000,0x6D2C0
+lmvm wyefinbp
+x wyefinbp!*
+```
+
+两种方式择一，不要同时将同一段内存登记成两个模块。改名本身不会修改 EFI 内部的 CodeView 调试记录，所以无需为了名字一致将原 PDB 手工改名。实际 PDB 可能叫 wyefinbp2.pdb，也可能采用构建系统给出的其他名字，以文件内容及日志为准。
+
+#### 7.9.3 已经遇到的错误与解决顺序
+
+本次用户实际执行：
+
+```text
+.reload /f wyefinbp.efi=0xDF01000,0x6D2C0
+*** WARNING: Unable to verify timestamp for wyefinbp.efi
+Unable to load image wyefinbp.efi, Win32 error 0n2
+```
+
+随后 lm 中显示：
+
+```text
+00000000`0df01000 00000000`0df6e2c0 wyefinbp T (no symbols)
+```
+
+说明 WinDbg 已建立该地址范围的模块记录，但没有成功加载符号。Win32 error 0n2 是十进制错误 2（找不到指定文件），优先核对本地 EFI 文件和 .exepath。单单 .sympath 路径显示 OK 只代表路径通过检查，并不能证明 PDB 已找到或匹配。timestamp 警告也不是单凭一条日志就能断定 PDB 损坏。
+
+排查顺序：
+
+1. 在 Win10 调试虚拟机核实原始 EFI 和 PDB 是否真实存在，避免误用宿主机或 Win7 里的磁盘路径。
+2. 核对 `.exepath` 中包含本地原始 EFI 所在目录，`.sympath` 中包含 PDB 所在的具体目录；符号路径不应被误认为会自动递归搜索所有子目录。
+3. 比较原始 EFI 与改名后的 EFI 内容，并确认目标运行的是同一次构建。
+4. 检查实际目标内存是否能读。在 WinDbg 中执行 `db 0xDF01000 L20`（地址替换为本次 ImageBase）。如果 PE DOS 头仍存在，通常从 4D 5A 开始；头被处理、映像格式差异或内存读取异常时不能仅据此判断整个 EFI 无效。
+5. 执行 `!sym noisy` 后重新 .reload /f，观察它具体尝试的 EFI、PDB、符号 ID 与失败原因。
+6. 如仍然失败，在 VS2010 对应的 Visual Studio Command Prompt 中检查原始映像（如有中间链接文件，也分别检查）：
+
+```cmd
+dumpbin /headers C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\wyefinbp2.efi
+```
+
+查看 PE Debug Directory 中的 CodeView 记录（如 RSDS、PDB 路径及标识）。旧版工具链或 GenFw 可能改变/剥离某些调试记录；如果最终映像缺乏可识别的调试信息，需保留同次构建中间 PE、PDB、MAP，核实实际节布局与符号 RVA 后再尝试相关排查，不能直接假定中间 DLL 和最终 EFI 的地址映射相同。
+
+不要用 `.reload /i` 强制接受不匹配 PDB 来掩盖问题。错误符号可能让断点落在错误机器指令上。
+
+#### 7.9.4 验证并进入源码调试
+
+符号加载成功的判断不是 lm 中出现模块，而是：
+
+- `lmvm wyefinbp2` 显示有效的匹配符号信息；最好是带源码行号的私有 PDB。
+- `x wyefinbp2!*` 能解析实际存在的函数。
+- 选取等待输入之后会执行的函数，用 `u wyefinbp2!实际函数名` 验证反汇编。
+
+设置断点（以下 DebugTarget 仅为函数名示例，先用 x 查实际名称）：
+
+```text
+bp wyefinbp2!DebugTarget
+bl
+g
+```
+
+只有执行 g 恢复 CPU 后，才回虚拟机 B 的 UEFI 界面按键，让代码继续执行。命中断点后尝试：
+
+```text
+.open -a @$ip
+dv
+p
+t
+```
+
+如使用改名后的模块登记，则把以上命令中的 wyefinbp2 改成 wyefinbp。源码行步进、局部变量和调用栈仍取决于匹配 PDB、编译优化以及当前 EXDI 支持。初始目标应先验证地址断点，再验证符号及源码。
+
+结束详细符号日志：
+
+```text
+!sym quiet
+```
+
 ## 8. 备选：使用 SSH 隧道（避免直接暴露 GDB 服务）
 
 如果两台实体电脑处于共享网络，建议采用经过身份验证的 SSH 转发，而不是直接向网络暴露 GDB Stub。
@@ -584,10 +799,10 @@ debugStub.listen.guest64 = "TRUE"
 
 取消或设为 FALSE 的 guest64.remote，验证本地监听 127.0.0.1:8864。
 
-在 Win10 调试虚拟机 A 执行（替换用户及宿主机 IP）：
+在 Win10 调试虚拟机 A 执行（替换 your_user 为目标宿主机上的授权 SSH 用户）：
 
 ```cmd
-ssh -N -L 127.0.0.1:8864:127.0.0.1:8864 your_user@192.168.1.100
+ssh -N -L 127.0.0.1:8864:127.0.0.1:8864 your_user@192.168.0.100
 ```
 
 保持 SSH 会话运行，完成主机指纹验证和身份认证，在 WinDbg EXDI 中填写：
@@ -627,7 +842,7 @@ netstat -ano | findstr ":8864"
 调试虚拟机 A（Win10）：
 
 ```powershell
-Test-NetConnection 192.168.1.100 -Port 8864
+Test-NetConnection 192.168.0.100 -Port 8864
 ```
 
 WinDbg EXDI（在目标中断后）：
@@ -644,7 +859,19 @@ x MyBoot!*
 bl
 ```
 
-上述地址和目录均为示例；确认实际数值后再执行对应的 .reload。
+本次项目可以用第 7.9 节的实际命令替代以上通用 MyBoot 示例：
+
+```text
+.exepath+ C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64
+.sympath+ C:\WFBS\Src\Build\AppPkg\DEBUG_VS2010x86\X64\WYEfi2\wyefinbp2\DEBUG
+.srcpath+ C:\WFBS\Src\WYEfi2
+!sym noisy
+.reload /f wyefinbp2.efi=0xDF01000,0x6D2C0
+lmvm wyefinbp2
+x wyefinbp2!*
+```
+
+地址为本次已经尝试的值，下次必须重新获取；目录如有移动也必须调整。
 
 | WinDbg 命令 | 作用 |
 | --- | --- |
@@ -672,7 +899,7 @@ bl
 - [ ] WinDbg EXDI 连接成功，能查看寄存器和指令。
 - [ ] 已准备同次编译的 EFI、PDB、源码。
 - [ ] 已获得本次实际 EFI 映像加载地址与大小。
-- [ ] 地址断点通过验证，若支持，进一步验证符号断点和源码调试。
+- [ ] 地址断点通过验证，若支持，进一步验证符号断点和源码调试（本次记录到手动登记模块，尚未确认 PDB 成功）。
 - [ ] 调试结束后删除断点、恢复目标并按需退出调试会话。
 
 不再使用时，完全关闭 Win7 虚拟机并移除添加的 debugStub 配置或恢复备份，重新启动确认端口不再监听。
@@ -696,3 +923,7 @@ Remove-NetFirewallRule -DisplayName "VMware GDB Debug 8864"
 6. [Microsoft：.open 打开源码](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-open--open-source-file-)
 7. [Microsoft：New-NetFirewallRule](https://learn.microsoft.com/en-us/powershell/module/netsecurity/new-netfirewallrule)
 8. [Microsoft：/DEBUG 生成调试信息](https://learn.microsoft.com/en-us/cpp/build/reference/debug-generate-debug-info)
+
+9. [Microsoft：.exepath 设置可执行映像搜索路径](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/-exepath--set-executable-path-)
+10. [Microsoft：验证符号与详细符号日志](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/verifying-symbols)
+11. [UEFI Forum：EFI Loaded Image Protocol](https://uefi.org/sites/default/files/resources/UEFI_2.8_final.pdf#page=353)
